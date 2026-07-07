@@ -82,13 +82,18 @@ impl State {
 /// );
 /// assert!((c.value(&[1.0, 0.0])).abs() < 1e-10); // on constraint surface
 /// ```
+/// Constraint value function c(q) → f64.
+type ConstraintValueFn = Box<dyn Fn(&[f64]) -> f64>;
+/// Constraint gradient function ∇c(q) → Vec<f64>.
+type ConstraintGradientFn = Box<dyn Fn(&[f64]) -> Vec<f64>>;
+
 pub struct Constraint {
     /// Weight (penalty coefficient) for this constraint.
     pub weight: f64,
     /// Constraint function c(q) → f64. Should be 0 on the constraint surface.
-    pub value_fn: Box<dyn Fn(&[f64]) -> f64>,
+    pub value_fn: ConstraintValueFn,
     /// Gradient of the constraint function ∇c(q).
-    pub gradient_fn: Box<dyn Fn(&[f64]) -> Vec<f64>>,
+    pub gradient_fn: ConstraintGradientFn,
     /// Current Lagrange multiplier estimate.
     pub multiplier: f64,
     /// Slack variable for relaxation.
@@ -99,8 +104,8 @@ impl Constraint {
     /// Create a new constraint with given weight, value function, and gradient function.
     pub fn new(
         weight: f64,
-        value_fn: Box<dyn Fn(&[f64]) -> f64>,
-        gradient_fn: Box<dyn Fn(&[f64]) -> Vec<f64>>,
+        value_fn: ConstraintValueFn,
+        gradient_fn: ConstraintGradientFn,
     ) -> Self {
         Constraint {
             weight,

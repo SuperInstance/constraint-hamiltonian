@@ -85,7 +85,7 @@ fn main() {
     let initial_e = h_ho.augmented_energy(&state_ho);
     let mut max_drift = 0.0_f64;
 
-    for step in 0..100_000 {
+    for _step in 0..100_000 {
         state_ho = h_ho.step(&state_ho, 0.01);
         let drift = (h_ho.augmented_energy(&state_ho) - initial_e).abs();
         max_drift = max_drift.max(drift);
