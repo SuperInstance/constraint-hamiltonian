@@ -1,11 +1,13 @@
+use crate::error::{HamiltonianError, Result};
 use crate::hamiltonian::HamiltonianSystem;
 use crate::integrator::SymplecticIntegrator;
 use crate::phase::PhasePortrait;
 
-/// Check if energy is conserved within a given tolerance over the entire trajectory.
+/// Check if energy stayed within a tolerance of its start. False for fewer
+/// than two points: nothing has been shown.
 pub fn check_energy_conservation(portrait: &PhasePortrait, tolerance: f64) -> bool {
     if portrait.trajectory.len() < 2 {
-        return true;
+        return false;
     }
     let initial_energy = portrait.trajectory[0].energy;
     portrait
@@ -25,22 +27,16 @@ pub struct DriftReport {
     pub drift_rate: f64, // drift per unit time
 }
 
-/// Compute a detailed drift report from a phase portrait.
-pub fn drift_report(portrait: &PhasePortrait) -> DriftReport {
-    if portrait.trajectory.is_empty() {
-        return DriftReport {
-            initial_energy: 0.0,
-            final_energy: 0.0,
-            max_abs_drift: 0.0,
-            mean_drift: 0.0,
-            rms_drift: 0.0,
-            drift_rate: 0.0,
-        };
+/// Compute a detailed drift report from a phase portrait; `None` if it is empty.
+pub fn drift_report(portrait: &PhasePortrait) -> Option<DriftReport> {
+    let last = portrait.trajectory.last()?;
+    if portrait.trajectory.iter().any(|p| !p.energy.is_finite()) {
+        return None;
     }
 
     let initial_energy = portrait.trajectory[0].energy;
-    let final_energy = portrait.trajectory.last().unwrap().energy;
-    let total_time = portrait.trajectory.last().unwrap().time;
+    let final_energy = last.energy;
+    let total_time = last.time;
 
     let drifts: Vec<f64> = portrait
         .trajectory
@@ -57,50 +53,32 @@ pub fn drift_report(portrait: &PhasePortrait) -> DriftReport {
         0.0
     };
 
-    DriftReport {
+    Some(DriftReport {
         initial_energy,
         final_energy,
         max_abs_drift,
         mean_drift,
         rms_drift,
         drift_rate,
-    }
+    })
 }
 
-/// Compare two integration methods on the same Hamiltonian system.
+/// Run Euler, Verlet and Störmer-Verlet from the system's present state, with
+/// its own potential and constraints. The state is put back afterwards.
 pub fn compare_methods(
-    system: &HamiltonianSystem,
+    system: &mut HamiltonianSystem,
     steps: usize,
-) -> (DriftReport, DriftReport, DriftReport) {
-    let mut sys1 = system.clone_for_comparison();
-    let mut sys2 = system.clone_for_comparison();
-    let mut sys3 = system.clone_for_comparison();
-
-    use crate::integrator::IntegrationMethod;
-
-    let mut euler = SymplecticIntegrator::new(IntegrationMethod::Euler, steps);
-    let mut verlet = SymplecticIntegrator::new(IntegrationMethod::Verlet, steps);
-    let mut stormer = SymplecticIntegrator::new(IntegrationMethod::StormerVerlet, steps);
-
-    let p1 = euler.integrate(&mut sys1);
-    let p2 = verlet.integrate(&mut sys2);
-    let p3 = stormer.integrate(&mut sys3);
-
-    (drift_report(&p1), drift_report(&p2), drift_report(&p3))
-}
-
-impl HamiltonianSystem {
-    /// Clone for comparison (can't clone closures, so we just reconstruct with same numeric state).
-    fn clone_for_comparison(&self) -> Self {
-        Self {
-            positions: self.positions.clone(),
-            momenta: self.momenta.clone(),
-            mass_matrix: self.mass_matrix.clone(),
-            potential: Box::new(|_| 0.0), // Will be overwritten by caller
-            constraints: vec![],
-            dt: self.dt,
-        }
-    }
+) -> Result<(DriftReport, DriftReport, DriftReport)> {
+    use crate::integrator::IntegrationMethod::{Euler, StormerVerlet, Verlet};
+    let start = (system.positions.clone(), system.momenta.clone());
+    let mut run = |method| {
+        let result = SymplecticIntegrator::new(method, steps).integrate(system);
+        system.positions.clone_from(&start.0);
+        system.momenta.clone_from(&start.1);
+        let portrait = result?;
+        drift_report(&portrait).ok_or_else(|| HamiltonianError::NotFinite("energy".into()))
+    };
+    Ok((run(Euler)?, run(Verlet)?, run(StormerVerlet)?))
 }
 
 #[cfg(test)]
@@ -120,7 +98,7 @@ mod tests {
         .unwrap();
 
         let mut integrator = SymplecticIntegrator::new(IntegrationMethod::Verlet, 100);
-        integrator.integrate(&mut sys)
+        integrator.integrate(&mut sys).unwrap()
     }
 
     #[test]
@@ -138,7 +116,7 @@ mod tests {
     #[test]
     fn test_drift_report() {
         let portrait = harmonic_portrait();
-        let report = drift_report(&portrait);
+        let report = drift_report(&portrait).unwrap();
         assert!((report.initial_energy - 0.5).abs() < 1e-10);
         assert!(report.max_abs_drift >= 0.0);
         assert!(report.rms_drift >= 0.0);
@@ -151,7 +129,6 @@ mod tests {
             trajectory: vec![],
             total_energy_drift: 0.0,
         };
-        let report = drift_report(&portrait);
-        assert_eq!(report.max_abs_drift, 0.0);
+        assert!(drift_report(&portrait).is_none());
     }
 }

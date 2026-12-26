@@ -1,4 +1,5 @@
-use crate::constraint::{project_momenta, project_positions};
+use crate::constraint::{jacobian, newton, project_momenta};
+use crate::error::{HamiltonianError, Result};
 use crate::hamiltonian::HamiltonianSystem;
 use crate::phase::{PhasePoint, PhasePortrait};
 use serde::{Deserialize, Serialize};
@@ -27,16 +28,41 @@ impl SymplecticIntegrator {
         Self {
             method,
             steps,
-            energy_drift: Vec::with_capacity(steps),
+            energy_drift: Vec::new(),
         }
     }
 
     /// Integrate the system, returning a phase portrait.
-    pub fn integrate(&mut self, system: &mut HamiltonianSystem) -> PhasePortrait {
+    ///
+    /// A constrained system must start on its constraints. With constraints the
+    /// Verlet methods are RATTLE: both use the same step.
+    pub fn integrate(&mut self, system: &mut HamiltonianSystem) -> Result<PhasePortrait> {
+        system.validate()?;
+        self.energy_drift.clear();
+        let size = self.steps.saturating_add(1).saturating_mul(system.dof());
+        if size > 10_000_000 {
+            return Err(HamiltonianError::TooLarge);
+        }
+        for c in &system.constraints {
+            let value = c.evaluate(&system.positions);
+            if !(value.abs() <= c.tolerance) {
+                return Err(HamiltonianError::ConstraintViolation {
+                    name: c.name.clone(),
+                    value,
+                    tolerance: c.tolerance,
+                });
+            }
+        }
+        if !system.constraints.is_empty() {
+            system.project_momenta()?;
+        }
         let initial_energy = system.total_energy();
+        if !initial_energy.is_finite() {
+            return Err(HamiltonianError::NotFinite("energy".into()));
+        }
         let dt = system.dt;
 
-        let mut trajectory = Vec::with_capacity(self.steps + 1);
+        let mut trajectory = Vec::new();
         trajectory.push(PhasePoint {
             time: 0.0,
             positions: system.positions.clone(),
@@ -45,19 +71,30 @@ impl SymplecticIntegrator {
         });
 
         for step in 1..=self.steps {
-            match self.method {
-                IntegrationMethod::Euler => self.step_euler(system, dt),
-                IntegrationMethod::Verlet => self.step_verlet(system, dt),
-                IntegrationMethod::StormerVerlet => self.step_stormer_verlet(system, dt),
-            }
-
-            // Project constraints
-            if !system.constraints.is_empty() {
-                project_momenta(&system.positions, &mut system.momenta, &system.constraints);
-                project_positions(&mut system.positions, &system.constraints, 10);
+            if system.constraints.is_empty() {
+                match self.method {
+                    IntegrationMethod::Euler => self.step_euler(system, dt),
+                    IntegrationMethod::Verlet => self.step_verlet(system, dt),
+                    IntegrationMethod::StormerVerlet => self.step_stormer_verlet(system, dt),
+                }
+            } else if self.method == IntegrationMethod::Euler {
+                self.step_euler(system, dt);
+                system.project_positions(50)?;
+                system.project_momenta()?;
+            } else {
+                self.step_rattle(system, dt)?;
             }
 
             let energy = system.total_energy();
+            if !energy.is_finite()
+                || system
+                    .positions
+                    .iter()
+                    .chain(&system.momenta)
+                    .any(|x| !x.is_finite())
+            {
+                return Err(HamiltonianError::NotFinite(format!("state at step {step}")));
+            }
             self.energy_drift.push(energy - initial_energy);
 
             trajectory.push(PhasePoint {
@@ -68,12 +105,51 @@ impl SymplecticIntegrator {
             });
         }
 
-        let total_drift = self.energy_drift.iter().last().copied().unwrap_or(0.0);
+        let total_drift = self.energy_drift.last().copied().unwrap_or(0.0);
 
-        PhasePortrait {
+        Ok(PhasePortrait {
             trajectory,
             total_energy_drift: total_drift,
+        })
+    }
+
+    /// Verlet with SHAKE on the positions and a velocity projection (RATTLE).
+    fn step_rattle(&self, system: &mut HamiltonianSystem, dt: f64) -> Result<()> {
+        let start = jacobian(&system.positions, &system.constraints)?;
+        let forces = system.forces();
+        for (p, f) in system.momenta.iter_mut().zip(&forces) {
+            *p += 0.5 * dt * f;
         }
+        let mut q: Vec<f64> = system
+            .positions
+            .iter()
+            .zip(&system.momenta)
+            .zip(&system.mass_matrix)
+            .map(|((q, p), m)| q + dt * p / m)
+            .collect();
+        let free = q.clone();
+        newton(
+            &mut q,
+            &system.mass_matrix,
+            &system.constraints,
+            Some(&start),
+            50,
+        )?;
+        // The position correction is also an impulse.
+        for (i, p) in system.momenta.iter_mut().enumerate() {
+            *p += system.mass_matrix[i] * (q[i] - free[i]) / dt;
+        }
+        system.positions = q;
+        let forces = system.forces();
+        for (p, f) in system.momenta.iter_mut().zip(&forces) {
+            *p += 0.5 * dt * f;
+        }
+        project_momenta(
+            &system.positions,
+            &mut system.momenta,
+            &system.mass_matrix,
+            &system.constraints,
+        )
     }
 
     /// Forward Euler step: non-symplectic baseline.
@@ -189,7 +265,7 @@ mod tests {
     fn test_euler_drifts_energy() {
         let mut sys = harmonic_system();
         let mut integrator = SymplecticIntegrator::new(IntegrationMethod::Euler, 1000);
-        let _portrait = integrator.integrate(&mut sys);
+        let _portrait = integrator.integrate(&mut sys).unwrap();
         // Euler should show noticeable drift
         assert!(integrator.max_energy_drift() > 0.001);
     }
@@ -198,7 +274,7 @@ mod tests {
     fn test_verlet_preserves_energy() {
         let mut sys = harmonic_system();
         let mut integrator = SymplecticIntegrator::new(IntegrationMethod::Verlet, 1000);
-        let _portrait = integrator.integrate(&mut sys);
+        let _portrait = integrator.integrate(&mut sys).unwrap();
         assert!(
             integrator.max_energy_drift() < 0.001,
             "Verlet energy drift too large: {}",
@@ -210,7 +286,7 @@ mod tests {
     fn test_stormer_verlet_preserves_energy() {
         let mut sys = harmonic_system();
         let mut integrator = SymplecticIntegrator::new(IntegrationMethod::StormerVerlet, 1000);
-        let _portrait = integrator.integrate(&mut sys);
+        let _portrait = integrator.integrate(&mut sys).unwrap();
         assert!(
             integrator.max_energy_drift() < 0.001,
             "Störmer-Verlet energy drift too large: {}",
@@ -226,8 +302,8 @@ mod tests {
         let mut euler = SymplecticIntegrator::new(IntegrationMethod::Euler, 1000);
         let mut verlet = SymplecticIntegrator::new(IntegrationMethod::Verlet, 1000);
 
-        euler.integrate(&mut sys_euler);
-        verlet.integrate(&mut sys_verlet);
+        euler.integrate(&mut sys_euler).unwrap();
+        verlet.integrate(&mut sys_verlet).unwrap();
 
         assert!(
             verlet.max_energy_drift() < euler.max_energy_drift(),
@@ -252,7 +328,7 @@ mod tests {
 
         let steps = 6283; // ~2π/0.001 ≈ one full period
         let mut integrator = SymplecticIntegrator::new(IntegrationMethod::Verlet, steps);
-        let portrait = integrator.integrate(&mut sys);
+        let portrait = integrator.integrate(&mut sys).unwrap();
 
         // After one period, should return close to initial position
         let final_q = portrait.trajectory.last().unwrap().positions[0];
@@ -266,7 +342,7 @@ mod tests {
     fn test_phase_portrait_has_correct_length() {
         let mut sys = harmonic_system();
         let mut integrator = SymplecticIntegrator::new(IntegrationMethod::Verlet, 100);
-        let portrait = integrator.integrate(&mut sys);
+        let portrait = integrator.integrate(&mut sys).unwrap();
         assert_eq!(portrait.trajectory.len(), 101); // initial + 100 steps
     }
 
@@ -290,7 +366,7 @@ mod tests {
         .unwrap();
 
         let mut integrator = SymplecticIntegrator::new(IntegrationMethod::Verlet, 1000);
-        let portrait = integrator.integrate(&mut sys);
+        let portrait = integrator.integrate(&mut sys).unwrap();
 
         // Check constraint maintained at every step
         for point in &portrait.trajectory {
@@ -309,7 +385,7 @@ mod tests {
     fn test_rms_drift() {
         let mut sys = harmonic_system();
         let mut integrator = SymplecticIntegrator::new(IntegrationMethod::Verlet, 100);
-        integrator.integrate(&mut sys);
+        integrator.integrate(&mut sys).unwrap();
         let rms = integrator.rms_energy_drift();
         assert!(rms >= 0.0);
     }
@@ -332,7 +408,7 @@ mod tests {
 
         let _initial_energy = sys.total_energy();
         let mut integrator = SymplecticIntegrator::new(IntegrationMethod::Verlet, 10000);
-        integrator.integrate(&mut sys);
+        integrator.integrate(&mut sys).unwrap();
 
         // Energy should stay bounded (Verlet is symplectic)
         assert!(

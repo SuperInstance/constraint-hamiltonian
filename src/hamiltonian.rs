@@ -59,22 +59,53 @@ impl HamiltonianSystem {
                 context: "mass_matrix".into(),
             });
         }
-        for (i, &m) in mass_matrix.iter().enumerate() {
-            if m <= 0.0 {
-                return Err(HamiltonianError::NonPositiveMass { index: i, value: m });
-            }
-        }
-        if dt <= 0.0 {
-            return Err(HamiltonianError::NonPositiveTimeStep(dt));
-        }
-        Ok(Self {
+        let system = Self {
             positions,
             momenta,
             mass_matrix,
             potential,
             constraints,
             dt,
-        })
+        };
+        system.validate()?;
+        Ok(system)
+    }
+
+    /// Checks the public fields: sizes, finite numbers, positive masses and step.
+    pub fn validate(&self) -> Result<()> {
+        let n = self.positions.len();
+        if n == 0 {
+            return Err(HamiltonianError::EmptySystem);
+        }
+        for (len, context) in [
+            (self.momenta.len(), "momenta"),
+            (self.mass_matrix.len(), "mass_matrix"),
+        ] {
+            if len != n {
+                return Err(HamiltonianError::DimensionMismatch {
+                    expected: n,
+                    found: len,
+                    context: context.into(),
+                });
+            }
+        }
+        if self
+            .positions
+            .iter()
+            .chain(&self.momenta)
+            .any(|x| !x.is_finite())
+        {
+            return Err(HamiltonianError::NotFinite("position or momentum".into()));
+        }
+        for (i, &m) in self.mass_matrix.iter().enumerate() {
+            if !(m > 0.0 && m.is_finite()) {
+                return Err(HamiltonianError::NonPositiveMass { index: i, value: m });
+            }
+        }
+        if !(self.dt > 0.0 && self.dt.is_finite()) {
+            return Err(HamiltonianError::NonPositiveTimeStep(self.dt));
+        }
+        Ok(())
     }
 
     /// Number of degrees of freedom.
@@ -104,9 +135,9 @@ impl HamiltonianSystem {
     /// Compute forces: F_i = -∂V/∂q_i using central finite differences.
     pub fn forces(&self) -> Vec<f64> {
         let n = self.positions.len();
-        let eps = 1e-8;
         let mut f = vec![0.0; n];
         for i in 0..n {
+            let eps = 6e-6 * self.positions[i].abs().max(1.0);
             let mut q_plus = self.positions.clone();
             let mut q_minus = self.positions.clone();
             q_plus[i] += eps;
@@ -131,7 +162,7 @@ impl HamiltonianSystem {
             .iter()
             .filter_map(|c| {
                 let val = c.evaluate(&self.positions);
-                if val.abs() > c.tolerance {
+                if !(val.abs() <= c.tolerance) {
                     Some((c.name.clone(), val, c.tolerance))
                 } else {
                     None
@@ -145,14 +176,26 @@ impl HamiltonianSystem {
         }
     }
 
-    /// Project momenta onto the constraint tangent space.
-    pub fn project_momenta(&mut self) {
-        project_momenta(&self.positions, &mut self.momenta, &self.constraints);
+    /// Project momenta so that no constraint is changing: J M^-1 p = 0.
+    pub fn project_momenta(&mut self) -> Result<()> {
+        self.validate()?;
+        project_momenta(
+            &self.positions,
+            &mut self.momenta,
+            &self.mass_matrix,
+            &self.constraints,
+        )
     }
 
     /// Project positions back onto the constraint manifold.
-    pub fn project_positions(&mut self, max_iterations: usize) {
-        project_positions(&mut self.positions, &self.constraints, max_iterations);
+    pub fn project_positions(&mut self, max_iterations: usize) -> Result<()> {
+        self.validate()?;
+        project_positions(
+            &mut self.positions,
+            &self.mass_matrix,
+            &self.constraints,
+            max_iterations,
+        )
     }
 
     /// Create a builder for convenient system construction.

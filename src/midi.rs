@@ -2,12 +2,29 @@ use crate::error::{HamiltonianError, Result};
 use crate::phase::PhasePortrait;
 
 /// Map position → MIDI pitch (0-127) and momentum → velocity (0-127).
-pub fn phase_to_midi(portrait: &PhasePortrait) -> Vec<MidiEvent> {
-    let mut events = Vec::with_capacity(portrait.trajectory.len());
+/// Channels repeat after 16 coordinates (channel 10 is percussion in General MIDI).
+pub fn phase_to_midi(portrait: &PhasePortrait) -> Result<Vec<MidiEvent>> {
+    let mut events = Vec::new();
     for point in &portrait.trajectory {
+        let ticks = (point.time * 480.0).round();
+        if !(ticks >= 0.0 && ticks < f64::from(0x0FFF_0000u32))
+            || point
+                .positions
+                .iter()
+                .chain(&point.momenta)
+                .any(|x| !x.is_finite())
+            || point.momenta.len() != point.positions.len()
+        {
+            return Err(HamiltonianError::MidiExport(
+                "a point is not finite, is malformed, or is too late for MIDI".into(),
+            ));
+        }
+        if events.len() + point.positions.len() > 10_000_000 {
+            return Err(HamiltonianError::TooLarge);
+        }
         for (i, &q) in point.positions.iter().enumerate() {
             let pitch = position_to_pitch(q);
-            let velocity = momentum_to_velocity(point.momenta.get(i).copied().unwrap_or(0.0));
+            let velocity = momentum_to_velocity(point.momenta[i]);
             events.push(MidiEvent {
                 time_ticks: (point.time * 480.0).round() as u32, // 480 ticks per beat
                 pitch,
@@ -16,7 +33,7 @@ pub fn phase_to_midi(portrait: &PhasePortrait) -> Vec<MidiEvent> {
             });
         }
     }
-    events
+    Ok(events)
 }
 
 /// Convert a position value to a MIDI pitch (0-127).
@@ -44,61 +61,38 @@ pub struct MidiEvent {
 
 /// Export MIDI events as a basic Standard MIDI File (Format 0).
 pub fn export_midi(portrait: &PhasePortrait) -> Result<Vec<u8>> {
-    let events = phase_to_midi(portrait);
+    let events = phase_to_midi(portrait)?;
     if events.is_empty() {
         return Err(HamiltonianError::MidiExport("no events to export".into()));
     }
 
+    // Each note lasts 120 ticks, or until the next later note if sooner.
+    let mut starts: Vec<u32> = events.iter().map(|e| e.time_ticks).collect();
+    starts.sort_unstable();
+    starts.dedup();
+    let mut messages: Vec<(u32, bool, [u8; 3])> = Vec::with_capacity(2 * events.len());
+    for e in &events {
+        let next = starts.get(starts.partition_point(|&t| t <= e.time_ticks));
+        let off = next.map_or(e.time_ticks + 120, |&t| t.min(e.time_ticks + 120));
+        let channel = e.channel & 0x0F;
+        messages.push((
+            e.time_ticks,
+            true,
+            [0x90 | channel, e.pitch & 0x7F, e.velocity & 0x7F],
+        ));
+        messages.push((off, false, [0x80 | channel, e.pitch & 0x7F, 0]));
+    }
+    // Note offs come first within a tick.
+    messages.sort_by_key(|m| (m.0, m.1));
+
     let mut data = Vec::new();
-
-    // Group events by time
-    let mut timed_events: Vec<(u32, Vec<&MidiEvent>)> = Vec::new();
-    let mut current_time = 0u32;
-    let mut current_batch = Vec::new();
-
-    // Sort events by time
-    let mut sorted = events.clone();
-    sorted.sort_by_key(|e| e.time_ticks);
-
-    for event in &sorted {
-        if event.time_ticks != current_time && !current_batch.is_empty() {
-            timed_events.push((current_time, std::mem::take(&mut current_batch)));
-            current_time = event.time_ticks;
-        }
-        current_batch.push(event);
-    }
-    if !current_batch.is_empty() {
-        timed_events.push((current_time, current_batch));
-    }
-
-    // Build track data
-    let mut track_data = Vec::new();
-
-    // Tempo meta event: 120 BPM = 500000 microseconds per beat
-    track_data.extend_from_slice(&[0x00]); // delta time
-    track_data.extend_from_slice(&[0xFF, 0x51, 0x03]);
-    track_data.extend_from_slice(&[0x07, 0xA1, 0x20]); // 500000 µs
-
+    // Tempo meta event: 120 BPM = 500000 microseconds per beat, after delta 0.
+    let mut track_data = vec![0x00, 0xFF, 0x51, 0x03, 0x07, 0xA1, 0x20];
     let mut last_time = 0u32;
-    for (time, batch) in &timed_events {
-        let delta = time.saturating_sub(last_time);
-        write_variable_length(&mut track_data, delta);
-
-        for event in batch {
-            // Note on
-            track_data.push(0x90 | (event.channel & 0x0F));
-            track_data.push(event.pitch & 0x7F);
-            track_data.push(event.velocity & 0x7F);
-        }
-        last_time = *time;
-
-        // Note off after short duration
-        write_variable_length(&mut track_data, 120); // ~quarter note
-        for event in batch {
-            track_data.push(0x80 | (event.channel & 0x0F));
-            track_data.push(event.pitch & 0x7F);
-            track_data.push(0x00);
-        }
+    for (time, _, message) in messages {
+        write_variable_length(&mut track_data, time - last_time);
+        track_data.extend_from_slice(&message);
+        last_time = time;
     }
 
     // End of track
@@ -197,7 +191,7 @@ mod tests {
     #[test]
     fn test_phase_to_midi() {
         let portrait = simple_portrait();
-        let events = phase_to_midi(&portrait);
+        let events = phase_to_midi(&portrait).unwrap();
         assert_eq!(events.len(), 2); // 2 time points × 1 DOF
         assert_eq!(events[0].pitch, 60);
     }
@@ -251,7 +245,7 @@ mod tests {
         .unwrap();
 
         let mut integrator = SymplecticIntegrator::new(IntegrationMethod::Verlet, 50);
-        let portrait = integrator.integrate(&mut sys);
+        let portrait = integrator.integrate(&mut sys).unwrap();
         let data = export_midi(&portrait).unwrap();
         assert!(data.len() > 22); // At least header + some track data
     }
