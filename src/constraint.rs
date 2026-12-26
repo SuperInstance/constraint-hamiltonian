@@ -1,3 +1,5 @@
+use crate::error::{HamiltonianError, Result};
+
 /// A scalar constraint g(q) = 0 on the configuration manifold.
 #[allow(clippy::type_complexity)]
 pub struct Constraint {
@@ -49,88 +51,147 @@ impl Constraint {
     }
 }
 
-/// Project momenta onto the tangent space of all constraints.
-///
-/// p -= G^T (G G^T)^{-1} G p
-pub fn project_momenta(
-    positions: &[f64],
-    momenta: &mut [f64],
-    constraints: &[Constraint],
-) {
-    if constraints.is_empty() {
-        return;
-    }
-
-    let _n = positions.len();
-    let _m = constraints.len();
-
-    let jacobian: Vec<Vec<f64>> = constraints.iter().map(|c| c.gradient(positions)).collect();
-
-    // G p
-    let gp: Vec<f64> = jacobian
+/// Gradients of all constraints, checked for size and finiteness.
+pub(crate) fn jacobian(positions: &[f64], constraints: &[Constraint]) -> Result<Vec<Vec<f64>>> {
+    constraints
         .iter()
-        .map(|row| row.iter().zip(momenta.iter()).map(|(g, p)| g * p).sum())
-        .collect();
+        .map(|c| {
+            let row = c.gradient(positions);
+            if row.len() != positions.len() {
+                return Err(HamiltonianError::DimensionMismatch {
+                    expected: positions.len(),
+                    found: row.len(),
+                    context: format!("gradient of {}", c.name),
+                });
+            }
+            if row.iter().any(|x| !x.is_finite()) {
+                return Err(HamiltonianError::NotFinite(format!(
+                    "gradient of {}",
+                    c.name
+                )));
+            }
+            Ok(row)
+        })
+        .collect()
+}
 
-    // G G^T
-    let ggt: Vec<Vec<f64>> = jacobian
+/// Solves `(A M^-1 B^T) x = b` for the constraint Jacobians `a` and `b`.
+fn multipliers(a: &[Vec<f64>], b: &[Vec<f64>], masses: &[f64], rhs: &[f64]) -> Vec<f64> {
+    let matrix: Vec<Vec<f64>> = a
         .iter()
-        .map(|row_i| {
-            jacobian
-                .iter()
-                .map(|row_j| row_i.iter().zip(row_j.iter()).map(|(a, b)| a * b).sum())
+        .map(|x| {
+            b.iter()
+                .map(|y| {
+                    x.iter()
+                        .zip(y)
+                        .zip(masses)
+                        .map(|((x, y), m)| x * y / m)
+                        .sum()
+                })
                 .collect()
         })
         .collect();
-
-    let lambda = solve_linear_system(&ggt, &gp);
-
-    // p -= G^T lambda
-    for (j, mom) in momenta.iter_mut().enumerate() {
-        for (i, lam) in lambda.iter().enumerate() {
-            *mom -= jacobian[i][j] * lam;
-        }
-    }
+    solve_linear_system(&matrix, rhs)
 }
 
-/// Project positions back onto the constraint manifold using Newton iteration.
-pub fn project_positions(
-    positions: &mut [f64],
+fn check_sizes(positions: &[f64], masses: &[f64]) -> Result<()> {
+    if positions.len() != masses.len() || !masses.iter().all(|&m| m > 0.0 && m.is_finite()) {
+        return Err(HamiltonianError::NotFinite(
+            "one positive mass per coordinate".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Project momenta onto the tangent space of all constraints.
+///
+/// p -= G^T (G M^-1 G^T)^{-1} G M^-1 p
+pub fn project_momenta(
+    positions: &[f64],
+    momenta: &mut [f64],
+    masses: &[f64],
     constraints: &[Constraint],
-    max_iterations: usize,
-) {
-    for _ in 0..max_iterations {
-        let converged = constraints
-            .iter()
-            .all(|c| c.evaluate(positions).abs() <= c.tolerance * 0.1);
-        if converged {
-            return;
-        }
-
-        let _n = positions.len();
-        let _m = constraints.len();
-
-        let jacobian: Vec<Vec<f64>> = constraints.iter().map(|c| c.gradient(positions)).collect();
-        let values: Vec<f64> = constraints.iter().map(|c| c.evaluate(positions)).collect();
-
-        let ggt: Vec<Vec<f64>> = jacobian
-            .iter()
-            .map(|row_i| {
-                jacobian
-                    .iter()
-                    .map(|row_j| row_i.iter().zip(row_j.iter()).map(|(a, b)| a * b).sum())
-                    .collect()
+) -> Result<()> {
+    check_sizes(positions, masses)?;
+    if momenta.len() != positions.len() {
+        return Err(HamiltonianError::NotFinite(
+            "one momentum per coordinate".into(),
+        ));
+    }
+    let g = jacobian(positions, constraints)?;
+    let rate = |p: &[f64]| -> Vec<f64> {
+        g.iter()
+            .map(|row| {
+                row.iter()
+                    .zip(p)
+                    .zip(masses)
+                    .map(|((g, p), m)| g * p / m)
+                    .sum()
             })
-            .collect();
+            .collect()
+    };
+    let before = rate(momenta);
+    let lambda = multipliers(&g, &g, masses, &before);
+    let mut next = momenta.to_vec();
+    for (row, lam) in g.iter().zip(&lambda) {
+        for (p, x) in next.iter_mut().zip(row) {
+            *p -= x * lam;
+        }
+    }
+    let size = before.iter().fold(1.0_f64, |m, x| m.max(x.abs()));
+    if !rate(&next).iter().all(|x| x.abs() <= 1e-8 * size) {
+        return Err(HamiltonianError::Projection("momenta".into()));
+    }
+    momenta.copy_from_slice(&next);
+    Ok(())
+}
 
-        let lambda = solve_linear_system(&ggt, &values);
-
-        for (j, pos) in positions.iter_mut().enumerate() {
-            for (i, lam) in lambda.iter().enumerate() {
-                *pos -= jacobian[i][j] * lam;
+/// Newton iteration for `g(q) = 0`, moving along `M^-1 G0^T`. `G0` is `fixed`
+/// if given (SHAKE), else the current gradient. `q` is unchanged on error.
+pub(crate) fn newton(
+    positions: &mut [f64],
+    masses: &[f64],
+    constraints: &[Constraint],
+    fixed: Option<&[Vec<f64>]>,
+    max_iterations: usize,
+) -> Result<()> {
+    check_sizes(positions, masses)?;
+    let mut q = positions.to_vec();
+    for iteration in 0..=max_iterations {
+        let values: Vec<f64> = constraints.iter().map(|c| c.evaluate(&q)).collect();
+        let within = |factor: f64| {
+            values
+                .iter()
+                .zip(constraints)
+                .all(|(v, c)| v.abs() <= c.tolerance * factor)
+        };
+        if within(0.1) || (iteration == max_iterations && within(1.0)) {
+            positions.copy_from_slice(&q);
+            return Ok(());
+        }
+        if iteration == max_iterations || values.iter().any(|v| !v.is_finite()) {
+            break;
+        }
+        let now = jacobian(&q, constraints)?;
+        let along = fixed.unwrap_or(&now);
+        let lambda = multipliers(&now, along, masses, &values);
+        for (row, lam) in along.iter().zip(&lambda) {
+            for ((x, g), m) in q.iter_mut().zip(row).zip(masses) {
+                *x -= g * lam / m;
             }
         }
     }
+    Err(HamiltonianError::Projection("positions".into()))
+}
+
+/// Project positions onto the constraint manifold, weighting by mass.
+pub fn project_positions(
+    positions: &mut [f64],
+    masses: &[f64],
+    constraints: &[Constraint],
+    max_iterations: usize,
+) -> Result<()> {
+    newton(positions, masses, constraints, None, max_iterations)
 }
 
 /// Simple Gaussian elimination for a small linear system Ax = b.
@@ -142,15 +203,17 @@ fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
         aug_row[n] = b[i];
     }
 
+    let tiny = 1e-12 * a.iter().flatten().fold(0.0_f64, |m, x| m.max(x.abs()));
+
     // Forward elimination with partial pivoting
     for col in 0..n {
         // Find pivot
         let max_row = (col..n)
-            .max_by(|&r1, &r2| aug[r1][col].abs().partial_cmp(&aug[r2][col].abs()).unwrap())
+            .max_by(|&r1, &r2| aug[r1][col].abs().total_cmp(&aug[r2][col].abs()))
             .unwrap_or(col);
         aug.swap(col, max_row);
 
-        if aug[col][col].abs() < 1e-15 {
+        if aug[col][col].abs() <= tiny {
             continue;
         }
 
@@ -167,7 +230,7 @@ fn solve_linear_system(a: &[Vec<f64>], b: &[f64]) -> Vec<f64> {
     // Back substitution
     let mut x = vec![0.0; n];
     for i in (0..n).rev() {
-        if aug[i][i].abs() < 1e-15 {
+        if aug[i][i].abs() <= tiny {
             continue;
         }
         x[i] = aug[i][n];
@@ -221,9 +284,13 @@ mod tests {
 
         let positions = vec![1.0, 0.0, 0.0];
         let mut momenta = vec![1.0, 1.0, 0.0];
-        project_momenta(&positions, &mut momenta, &[c]);
+        project_momenta(&positions, &mut momenta, &[1.0; 3], &[c]).unwrap();
 
-        assert!(momenta[0].abs() < 1e-10, "radial component should be zero: got {}", momenta[0]);
+        assert!(
+            momenta[0].abs() < 1e-10,
+            "radial component should be zero: got {}",
+            momenta[0]
+        );
         assert!((momenta[1] - 1.0).abs() < 1e-10);
         assert!((momenta[2] - 0.0).abs() < 1e-10);
     }
@@ -231,7 +298,7 @@ mod tests {
     #[test]
     fn test_project_momenta_no_constraints() {
         let mut momenta = vec![1.0, 2.0, 3.0];
-        project_momenta(&[0.0, 0.0, 0.0], &mut momenta, &[]);
+        project_momenta(&[0.0; 3], &mut momenta, &[1.0; 3], &[]).unwrap();
         assert_eq!(momenta, vec![1.0, 2.0, 3.0]);
     }
 
@@ -245,9 +312,10 @@ mod tests {
         );
 
         let mut positions = vec![1.1, 0.0, 0.0];
-        project_positions(&mut positions, &[c], 20);
+        project_positions(&mut positions, &[1.0; 3], &[c], 20).unwrap();
 
-        let r2 = positions[0] * positions[0] + positions[1] * positions[1] + positions[2] * positions[2];
+        let r2 =
+            positions[0] * positions[0] + positions[1] * positions[1] + positions[2] * positions[2];
         assert!((r2 - 1.0).abs() < 1e-6, "should be on sphere: r^2 = {r2}");
     }
 

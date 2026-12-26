@@ -38,18 +38,29 @@ impl PhasePortrait {
     }
 
     /// Extract position component `i` over time.
-    pub fn position_series(&self, i: usize) -> Vec<f64> {
-        self.trajectory.iter().map(|p| p.positions[i]).collect()
+    /// `None` if any point has no component `i`.
+    pub fn position_series(&self, i: usize) -> Option<Vec<f64>> {
+        self.trajectory
+            .iter()
+            .map(|p| p.positions.get(i).copied())
+            .collect()
     }
 
     /// Extract momentum component `i` over time.
-    pub fn momentum_series(&self, i: usize) -> Vec<f64> {
-        self.trajectory.iter().map(|p| p.momenta[i]).collect()
+    pub fn momentum_series(&self, i: usize) -> Option<Vec<f64>> {
+        self.trajectory
+            .iter()
+            .map(|p| p.momenta.get(i).copied())
+            .collect()
     }
 
     /// Export as CSV string.
     pub fn to_csv(&self) -> String {
-        let n = self.trajectory.first().map(|p| p.positions.len()).unwrap_or(0);
+        let n = self
+            .trajectory
+            .first()
+            .map(|p| p.positions.len())
+            .unwrap_or(0);
         let mut header = String::from("time");
         for i in 0..n {
             header.push_str(&format!(",q{i}"));
@@ -75,11 +86,28 @@ impl PhasePortrait {
 
     /// Export as JSON string (requires serde serialization).
     pub fn to_json(&self) -> Result<String, serde_json::Error> {
+        // JSON has no NaN or infinity; they would be written as null.
+        let finite = self.total_energy_drift.is_finite()
+            && self.trajectory.iter().all(|p| {
+                [p.time, p.energy]
+                    .iter()
+                    .chain(&p.positions)
+                    .chain(&p.momenta)
+                    .all(|x| x.is_finite())
+            });
+        if !finite {
+            return Err(serde::ser::Error::custom(
+                "portrait has a non-finite number",
+            ));
+        }
         serde_json::to_string_pretty(self)
     }
 
-    /// Sample every k-th point (downsample for visualization).
-    pub fn sample(&self, k: usize) -> PhasePortrait {
+    /// Sample every k-th point (downsample for visualization); `None` if `k` is 0.
+    pub fn sample(&self, k: usize) -> Option<PhasePortrait> {
+        if k == 0 {
+            return None;
+        }
         let sampled: Vec<_> = self
             .trajectory
             .iter()
@@ -87,10 +115,10 @@ impl PhasePortrait {
             .filter(|(i, _)| i % k == 0)
             .map(|(_, p)| p.clone())
             .collect();
-        PhasePortrait {
+        Some(PhasePortrait {
             trajectory: sampled,
             total_energy_drift: self.total_energy_drift,
-        }
+        })
     }
 }
 
@@ -148,8 +176,8 @@ mod tests {
     #[test]
     fn test_position_momentum_series() {
         let p = make_portrait();
-        assert_eq!(p.position_series(0), vec![1.0, 0.99, 0.98]);
-        assert!((p.momentum_series(0)[2] - 0.2).abs() < 1e-10);
+        assert_eq!(p.position_series(0), Some(vec![1.0, 0.99, 0.98]));
+        assert!((p.momentum_series(0).unwrap()[2] - 0.2).abs() < 1e-10);
     }
 
     #[test]
@@ -171,7 +199,7 @@ mod tests {
     #[test]
     fn test_sample() {
         let p = make_portrait();
-        let sampled = p.sample(2);
+        let sampled = p.sample(2).unwrap();
         assert_eq!(sampled.len(), 2); // indices 0 and 2
     }
 }

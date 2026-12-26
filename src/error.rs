@@ -21,6 +21,12 @@ pub enum HamiltonianError {
     NonPositiveTimeStep(f64),
     /// Empty system (zero degrees of freedom).
     EmptySystem,
+    /// NaN or infinity where a number is needed.
+    NotFinite(String),
+    /// Constraint projection did not reach the tolerance.
+    Projection(String),
+    /// More steps and coordinates than can be stored.
+    TooLarge,
     /// MIDI export error.
     MidiExport(String),
     /// I/O error.
@@ -51,6 +57,9 @@ impl fmt::Display for HamiltonianError {
             }
             Self::NonPositiveTimeStep(dt) => write!(f, "non-positive time step: {dt}"),
             Self::EmptySystem => write!(f, "system has zero degrees of freedom"),
+            Self::NotFinite(what) => write!(f, "not finite: {what}"),
+            Self::Projection(msg) => write!(f, "constraint projection failed: {msg}"),
+            Self::TooLarge => write!(f, "trajectory too large to store"),
             Self::MidiExport(msg) => write!(f, "MIDI export error: {msg}"),
             Self::Io(e) => write!(f, "I/O error: {e}"),
         }

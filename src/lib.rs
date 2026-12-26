@@ -1,6 +1,6 @@
 //! # constraint-hamiltonian
 //!
-//! Hamiltonian constraint systems on graphs with symplectic integration.
+//! Hamiltonian systems with holonomic constraints and symplectic integration.
 //!
 //! This crate provides tools for simulating Hamiltonian dynamical systems with
 //! holonomic constraints, using symplectic (energy-preserving) integrators.
@@ -10,8 +10,7 @@
 //! - **Hamiltonian**: H(q, p) = p^T M^{-1} p / 2 + V(q) — kinetic + potential energy
 //! - **Symplectic integrators**: Verlet and Störmer-Verlet methods that preserve
 //!   the symplectic structure of Hamiltonian mechanics
-//! - **Constraints**: Holonomic constraints g(q) = 0 projected onto the tangent
-//!   space using SHAKE/RATTLE-style projections
+//! - **Constraints**: Holonomic constraints g(q) = 0, enforced by RATTLE
 //!
 //! ## Quick Start
 //!
@@ -29,11 +28,17 @@
 //! ).unwrap();
 //!
 //! let mut integrator = SymplecticIntegrator::new(IntegrationMethod::Verlet, 1000);
-//! let portrait = integrator.integrate(&mut system);
+//! let portrait = integrator.integrate(&mut system).unwrap();
 //!
 //! // Verlet preserves energy well
 //! assert!(integrator.max_energy_drift() < 0.001);
 //! ```
+
+#![allow(clippy::type_complexity, clippy::neg_cmp_op_on_partial_ord)]
+
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;
 
 pub mod conservation;
 pub mod constraint;

@@ -1,11 +1,12 @@
 [package]
 name = "constraint-hamiltonian"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
-description = "Hamiltonian constraint systems on graphs with symplectic integration"
+description = "Hamiltonian systems with holonomic constraints and symplectic integration"
 license = "MIT"
 repository = "https://github.com/SuperInstance/constraint-hamiltonian"
 keywords = ["hamiltonian", "symplectic", "constraint", "physics", "verlet"]
+exclude = ["AGENT.md", "CLAUDE.md", "memory/", "target/"]
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
