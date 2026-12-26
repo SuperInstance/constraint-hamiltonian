@@ -216,22 +216,27 @@ impl HamiltonianSystemBuilder {
     }
 
     pub fn build(self) -> Result<HamiltonianSystem> {
-        let positions = self.positions.ok_or_else(|| {
-            HamiltonianError::DimensionMismatch {
+        let positions = self
+            .positions
+            .ok_or_else(|| HamiltonianError::DimensionMismatch {
                 expected: 1,
                 found: 0,
                 context: "positions not set".into(),
-            }
-        })?;
+            })?;
         let n = positions.len();
         let momenta = self.momenta.unwrap_or_else(|| vec![0.0; n]);
         let mass_matrix = self.mass_matrix.unwrap_or_else(|| vec![1.0; n]);
-        let potential = self
-            .potential
-            .unwrap_or_else(|| Box::new(|_| 0.0));
+        let potential = self.potential.unwrap_or_else(|| Box::new(|_| 0.0));
         let dt = self.dt.unwrap_or(0.01);
 
-        HamiltonianSystem::new(positions, momenta, mass_matrix, potential, self.constraints, dt)
+        HamiltonianSystem::new(
+            positions,
+            momenta,
+            mass_matrix,
+            potential,
+            self.constraints,
+            dt,
+        )
     }
 }
 
@@ -318,14 +323,8 @@ mod tests {
 
     #[test]
     fn test_empty_system_rejected() {
-        let result = HamiltonianSystem::new(
-            vec![],
-            vec![],
-            vec![],
-            Box::new(|_| 0.0),
-            vec![],
-            0.01,
-        );
+        let result =
+            HamiltonianSystem::new(vec![], vec![], vec![], Box::new(|_| 0.0), vec![], 0.01);
         assert!(result.is_err());
     }
 

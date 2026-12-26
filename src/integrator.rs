@@ -105,7 +105,12 @@ impl SymplecticIntegrator {
         }
 
         // Step 2: full-step positions
-        for ((pos, mom), mass) in system.positions.iter_mut().zip(system.momenta.iter()).zip(system.mass_matrix.iter()) {
+        for ((pos, mom), mass) in system
+            .positions
+            .iter_mut()
+            .zip(system.momenta.iter())
+            .zip(system.mass_matrix.iter())
+        {
             *pos += dt * mom / mass;
         }
 
@@ -124,7 +129,12 @@ impl SymplecticIntegrator {
         let forces = system.forces();
 
         // Update positions
-        for ((pos, mom), (mass, f)) in system.positions.iter_mut().zip(system.momenta.iter()).zip(system.mass_matrix.iter().zip(forces.iter())) {
+        for ((pos, mom), (mass, f)) in system
+            .positions
+            .iter_mut()
+            .zip(system.momenta.iter())
+            .zip(system.mass_matrix.iter().zip(forces.iter()))
+        {
             *pos += dt * mom / mass + 0.5 * dt * dt * f / mass;
         }
 
@@ -132,7 +142,11 @@ impl SymplecticIntegrator {
         let forces_new = system.forces();
 
         // Update momenta
-        for (mom, (f_old, f_new)) in system.momenta.iter_mut().zip(forces.iter().zip(forces_new.iter())) {
+        for (mom, (f_old, f_new)) in system
+            .momenta
+            .iter_mut()
+            .zip(forces.iter().zip(forces_new.iter()))
+        {
             *mom += 0.5 * dt * (f_old + f_new);
         }
     }
@@ -258,7 +272,6 @@ mod tests {
 
     #[test]
     fn test_constrained_particle_on_sphere() {
-
         let constraint = crate::Constraint::new(
             "sphere",
             Box::new(|q| q[0] * q[0] + q[1] * q[1] + q[2] * q[2] - 1.0),

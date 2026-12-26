@@ -49,7 +49,11 @@ impl PhasePortrait {
 
     /// Export as CSV string.
     pub fn to_csv(&self) -> String {
-        let n = self.trajectory.first().map(|p| p.positions.len()).unwrap_or(0);
+        let n = self
+            .trajectory
+            .first()
+            .map(|p| p.positions.len())
+            .unwrap_or(0);
         let mut header = String::from("time");
         for i in 0..n {
             header.push_str(&format!(",q{i}"));

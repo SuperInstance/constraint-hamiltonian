@@ -7,9 +7,7 @@ pub fn phase_to_midi(portrait: &PhasePortrait) -> Vec<MidiEvent> {
     for point in &portrait.trajectory {
         for (i, &q) in point.positions.iter().enumerate() {
             let pitch = position_to_pitch(q);
-            let velocity = momentum_to_velocity(
-                point.momenta.get(i).copied().unwrap_or(0.0),
-            );
+            let velocity = momentum_to_velocity(point.momenta.get(i).copied().unwrap_or(0.0));
             events.push(MidiEvent {
                 time_ticks: (point.time * 480.0).round() as u32, // 480 ticks per beat
                 pitch,
@@ -48,9 +46,7 @@ pub struct MidiEvent {
 pub fn export_midi(portrait: &PhasePortrait) -> Result<Vec<u8>> {
     let events = phase_to_midi(portrait);
     if events.is_empty() {
-        return Err(HamiltonianError::MidiExport(
-            "no events to export".into(),
-        ));
+        return Err(HamiltonianError::MidiExport("no events to export".into()));
     }
 
     let mut data = Vec::new();
@@ -214,7 +210,7 @@ mod tests {
         assert_eq!(&data[0..4], b"MThd");
         assert_eq!(&data[8..10], &[0x00, 0x00]); // format 0
         assert_eq!(&data[10..12], &[0x00, 0x01]); // 1 track
-        // Check track header
+                                                  // Check track header
         assert_eq!(&data[14..18], b"MTrk");
     }
 

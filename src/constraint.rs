@@ -52,11 +52,7 @@ impl Constraint {
 /// Project momenta onto the tangent space of all constraints.
 ///
 /// p -= G^T (G G^T)^{-1} G p
-pub fn project_momenta(
-    positions: &[f64],
-    momenta: &mut [f64],
-    constraints: &[Constraint],
-) {
+pub fn project_momenta(positions: &[f64], momenta: &mut [f64], constraints: &[Constraint]) {
     if constraints.is_empty() {
         return;
     }
@@ -94,11 +90,7 @@ pub fn project_momenta(
 }
 
 /// Project positions back onto the constraint manifold using Newton iteration.
-pub fn project_positions(
-    positions: &mut [f64],
-    constraints: &[Constraint],
-    max_iterations: usize,
-) {
+pub fn project_positions(positions: &mut [f64], constraints: &[Constraint], max_iterations: usize) {
     for _ in 0..max_iterations {
         let converged = constraints
             .iter()
@@ -223,7 +215,11 @@ mod tests {
         let mut momenta = vec![1.0, 1.0, 0.0];
         project_momenta(&positions, &mut momenta, &[c]);
 
-        assert!(momenta[0].abs() < 1e-10, "radial component should be zero: got {}", momenta[0]);
+        assert!(
+            momenta[0].abs() < 1e-10,
+            "radial component should be zero: got {}",
+            momenta[0]
+        );
         assert!((momenta[1] - 1.0).abs() < 1e-10);
         assert!((momenta[2] - 0.0).abs() < 1e-10);
     }
@@ -247,7 +243,8 @@ mod tests {
         let mut positions = vec![1.1, 0.0, 0.0];
         project_positions(&mut positions, &[c], 20);
 
-        let r2 = positions[0] * positions[0] + positions[1] * positions[1] + positions[2] * positions[2];
+        let r2 =
+            positions[0] * positions[0] + positions[1] * positions[1] + positions[2] * positions[2];
         assert!((r2 - 1.0).abs() < 1e-6, "should be on sphere: r^2 = {r2}");
     }
 
